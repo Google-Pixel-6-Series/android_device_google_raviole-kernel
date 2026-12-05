@@ -1,0 +1,85 @@
+name: Build blu_spark Kernel (Clang 20)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-kernel:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout kernel source (ksu)
+        uses: actions/checkout@v4
+        with:
+          ref: ksu
+          fetch-depth: 1
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison build-essential cpio curl flex git kmod libelf-dev libssl-dev lz4 python3 rsync wget xz-utils
+
+      - name: Cache AOSP Clang 20 (r547379) & mkbootimg
+        id: cache-clang
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/clang-r547379
+            ~/tools
+          key: clang-r547379-mkbootimg-gs101-v1
+
+      - name: Download AOSP Clang 20 (r547379) & mkbootimg
+        if: steps.cache-clang.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p $HOME/clang-r547379 $HOME/tools
+          curl -LSs "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/clang-r547379.tar.gz" | tar -xz -C $HOME/clang-r547379
+          curl -LSs "https://android.googlesource.com/platform/system/tools/mkbootimg/+archive/refs/heads/main.tar.gz" | tar -xz -C $HOME/tools
+
+      - name: Verify Clang 20 version
+        run: $HOME/clang-r547379/bin/clang --version
+
+      - name: Compile blu_spark kernel with Clang 20
+        run: |
+          export PATH="$HOME/clang-r547379/bin:$PATH"
+          export ARCH=arm64
+          export SUBARCH=arm64
+
+          MAKE_ARGS=(
+            O=out
+            ARCH=arm64
+            LLVM=1
+            LLVM_IAS=1
+            CC=clang
+            LD=ld.lld
+            AR=llvm-ar
+            NM=llvm-nm
+            OBJCOPY=llvm-objcopy
+            OBJDUMP=llvm-objdump
+            STRIP=llvm-strip
+            CLANG_TRIPLE=aarch64-linux-gnu-
+            CROSS_COMPILE=aarch64-linux-gnu-
+            CROSS_COMPILE_COMPAT=arm-linux-gnueabi-
+          )
+
+          make "${MAKE_ARGS[@]}" blu_spark_defconfig
+          make -j$(nproc) "${MAKE_ARGS[@]}" Image.lz4 modules
+          make "${MAKE_ARGS[@]}" INSTALL_MOD_PATH=out/modules_install INSTALL_MOD_STRIP=1 modules_install
+
+      - name: Package boot.img for raviole (gs101)
+        run: |
+          python3 $HOME/tools/mkbootimg.py \
+            --kernel out/arch/arm64/boot/Image.lz4 \
+            --header_version 4 \
+            --os_version 16.0.0 \
+            --os_patch_level 2026-12 \
+            -o out/boot.img
+          ls -lh out/arch/arm64/boot/Image.lz4 out/boot.img
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: bluspark-raviole-clang20
+          path: |
+            out/arch/arm64/boot/Image.lz4
+            out/boot.img
+            out/System.map
+          retention-days: 7
