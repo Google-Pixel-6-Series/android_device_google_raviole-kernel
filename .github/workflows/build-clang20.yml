@@ -1,0 +1,218 @@
+name: Build blu_spark Kernel (Clang 20) & Push to raviole-kernels
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-kernel:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout kernel source (dec)
+        uses: actions/checkout@v4
+        with:
+          ref: dec
+          fetch-depth: 1
+
+      - name: Install build dependencies
+        run: |
+          set -e
+          sudo apt-get update
+          sudo apt-get install -y bc bison build-essential cpio curl flex git kmod libelf-dev libssl-dev lz4 python3 rsync wget xz-utils
+
+      - name: Cache AOSP Clang 20 (r547379) & mkbootimg
+        id: cache-clang
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/clang-r547379
+            ~/tools
+          key: clang-r547379-mkbootimg-gs101-v6
+
+      - name: Download AOSP Clang 20 (r547379) & mkbootimg
+        if: steps.cache-clang.outputs.cache-hit != 'true'
+        run: |
+          set -e
+          rm -rf "$HOME/clang-r547379" "$HOME/tools" /tmp/aosp-prebuilts
+          mkdir -p "$HOME/tools"
+
+          git clone --depth=1 --filter=blob:none --sparse https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86 /tmp/aosp-prebuilts
+          git -C /tmp/aosp-prebuilts sparse-checkout set clang-r547379
+          mv /tmp/aosp-prebuilts/clang-r547379 "$HOME/clang-r547379"
+          rm -rf /tmp/aosp-prebuilts
+
+          git clone --depth=1 https://android.googlesource.com/platform/system/tools/mkbootimg "$HOME/tools/mkbootimg"
+
+          test -x "$HOME/clang-r547379/bin/clang"
+          test -f "$HOME/tools/mkbootimg/mkbootimg.py"
+
+      - name: Verify Clang 20 version
+        run: |
+          set -e
+          "$HOME/clang-r547379/bin/clang" --version
+
+      - name: Fetch AOSP official 6.1 prebuilt modules (Android 14/15/16/17)
+        run: |
+          set -e
+          AOSP_URL="https://android.googlesource.com/device/google/raviole-kernel"
+
+          # Cek cabang utama AOSP secara cepat dengan sparse-checkout khusus folder 6.1
+          REMOTE_BRANCHES="main $(git ls-remote --heads "$AOSP_URL" | awk '{print $2}' | sed 's|refs/heads/||' | grep -E '^android(17|16|15|14)(-qpr[0-9]+)?-release$' | sort -rV | head -n 6)"
+          echo "Candidate AOSP branches:"
+          echo "$REMOTE_BRANCHES"
+
+          SAMPLE_KO=""
+          for br in $REMOTE_BRANCHES; do
+            echo "Checking AOSP branch: $br"
+            rm -rf /tmp/los-raviole
+            git clone --depth=1 --filter=blob:none --sparse --branch "$br" "$AOSP_URL" /tmp/los-raviole || continue
+            git -C /tmp/los-raviole sparse-checkout set 6.1 || continue
+
+            if [ -d /tmp/los-raviole/6.1 ]; then
+              SAMPLE_KO="$(find /tmp/los-raviole/6.1 -name "*.ko" -type f -size +1k | head -n 1)"
+              if [ -n "$SAMPLE_KO" ] && [ -f "$SAMPLE_KO" ]; then
+                echo "Berhasil menemukan biner 6.1 .ko pada AOSP branch: $br"
+                break
+              fi
+            fi
+          done
+
+          if [ -z "$SAMPLE_KO" ] || [ ! -f "$SAMPLE_KO" ]; then
+            echo "ERROR: Folder /6.1 berisi file .ko tidak ditemukan pada semua branch kandidat."
+            exit 1
+          fi
+
+          REF_DIR="/tmp/los-raviole/6.1"
+          echo "Using AOSP prebuilt directory: $REF_DIR"
+          echo "REF_DIR=$REF_DIR" >> "$GITHUB_ENV"
+
+          VERMAGIC="$(strings "$SAMPLE_KO" | grep -m 1 '^vermagic=' | sed 's/^vermagic=//' | awk '{print $1}')"
+          echo "Detected AOSP 6.1 module vermagic: $VERMAGIC"
+
+          if [[ "$VERMAGIC" != 6.1.* ]]; then
+            echo "ERROR: Vermagic bukan kernel 6.1 ($VERMAGIC). Membatalkan build."
+            exit 1
+          fi
+
+          TARGET_SUBLEVEL="$(echo "$VERMAGIC" | sed -E 's/^6\.1\.([0-9]+).*/\1/')"
+          LOCALVER_SUFFIX="$(echo "$VERMAGIC" | sed -E 's/^6\.1\.[0-9]+//')"
+
+          echo "TARGET_SUBLEVEL=$TARGET_SUBLEVEL" >> "$GITHUB_ENV"
+          echo "LOCALVER_SUFFIX=$LOCALVER_SUFFIX" >> "$GITHUB_ENV"
+          echo "VERMAGIC=$VERMAGIC" >> "$GITHUB_ENV"
+
+      - name: Compile blu_spark kernel with Clang 20 (exact 6.1 vermagic match)
+        run: |
+          set -e
+          export PATH="$HOME/clang-r547379/bin:$PATH"
+          export ARCH=arm64
+          export SUBARCH=arm64
+
+          sed -i -E "s/^SUBLEVEL = .*/SUBLEVEL = ${TARGET_SUBLEVEL}/" Makefile
+
+          MAKE_ARGS=(
+            O=out
+            ARCH=arm64
+            LLVM=1
+            LLVM_IAS=1
+            CC=clang
+            LD=ld.lld
+            AR=llvm-ar
+            NM=llvm-nm
+            OBJCOPY=llvm-objcopy
+            OBJDUMP=llvm-objdump
+            STRIP=llvm-strip
+            CLANG_TRIPLE=aarch64-linux-gnu-
+            CROSS_COMPILE=aarch64-linux-gnu-
+            CROSS_COMPILE_COMPAT=arm-linux-gnueabi-
+          )
+
+          make "${MAKE_ARGS[@]}" blu_spark_defconfig
+
+          ./scripts/config --file out/.config \
+            --set-str CONFIG_LOCALVERSION "${LOCALVER_SUFFIX}" \
+            --disable CONFIG_LOCALVERSION_AUTO \
+            --disable CONFIG_TRIM_UNUSED_KSYMS \
+            --disable CONFIG_MODVERSIONS \
+            --enable CONFIG_MODULE_FORCE_LOAD
+
+          make "${MAKE_ARGS[@]}" olddefconfig
+          make -j"$(nproc)" "${MAKE_ARGS[@]}" Image.lz4
+
+          echo "Compiled blu_spark UTS_RELEASE:"
+          cat out/include/config/kernel.release
+
+      - name: Merge blu_spark Image.lz4 with 6.1 modules, DTB & DTBO
+        run: |
+          set -e
+          MKBOOTIMG_PY="$HOME/tools/mkbootimg/mkbootimg.py"
+          if [ ! -f "$MKBOOTIMG_PY" ]; then
+            MKBOOTIMG_PY="$(find "$HOME/tools" -name "mkbootimg.py" -type f | head -n 1)"
+          fi
+          test -f "$MKBOOTIMG_PY"
+
+          python3 "$MKBOOTIMG_PY" \
+            --kernel out/arch/arm64/boot/Image.lz4 \
+            --header_version 4 \
+            --os_version 17.0.0 \
+            --os_patch_level 2026-12 \
+            -o out/boot.img
+
+          rm -rf out/dist
+          mkdir -p out/dist
+
+          cp -rf "${REF_DIR}/." out/dist/
+          find "${REF_DIR}" -mindepth 2 -type f \( -name "*.ko" -o -name "dtb.img" -o -name "dtbo.img" -o -name "*.dtb" \) -exec cp -f {} out/dist/ \;
+
+          cp -f out/arch/arm64/boot/Image.lz4 out/dist/Image.lz4
+          cp -f out/System.map out/dist/System.map
+          cp -f out/boot.img out/dist/boot.img
+
+          echo "=== Verifikasi file wajib BoardConfig-common.mk ==="
+          ls -lh out/dist/Image.lz4 out/dist/System.map out/dist/boot.img out/dist/vendor_dlkm.modules.load
+          ls -lh out/dist/dtb* out/dist/dtbo* out/dist/modules.load out/dist/vendor_boot.modules.load 2>/dev/null || true
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: bluspark-raviole-clang20
+          path: out/dist/
+          retention-days: 7
+
+      - name: Push complete prebuilt kernel & modules to raviole-kernels (lineage-24.0/6.1)
+        env:
+          TARGET_REPO: Google-Pixel-6-Series/android_device_google_raviole-kernels
+          TARGET_BRANCH: lineage-24.0
+          GH_TOKEN: ${{ secrets.KSU_PREBUILT_PUSH }}
+          SRC_SHA: ${{ github.sha }}
+        run: |
+          set -e
+          if [ -z "$GH_TOKEN" ]; then
+            echo "ERROR: Secret KSU_PREBUILT_PUSH belum diatur di repository secrets."
+            exit 1
+          fi
+
+          rm -rf /tmp/target-repo
+          REMOTE_URL="https://x-access-token:${GH_TOKEN}@github.com/${TARGET_REPO}.git"
+
+          if git ls-remote --heads "$REMOTE_URL" "$TARGET_BRANCH" | grep -q "refs/heads/${TARGET_BRANCH}$"; then
+            git clone --depth=1 --branch "$TARGET_BRANCH" "$REMOTE_URL" /tmp/target-repo
+            find /tmp/target-repo -mindepth 1 -maxdepth 1 ! -name '.git' -exec rm -rf {} +
+          else
+            mkdir -p /tmp/target-repo
+            git -C /tmp/target-repo init -b "$TARGET_BRANCH"
+            git -C /tmp/target-repo remote add origin "$REMOTE_URL"
+          fi
+
+          mkdir -p /tmp/target-repo/6.1
+          cp -rf "${GITHUB_WORKSPACE}/out/dist/." /tmp/target-repo/6.1/
+
+          git -C /tmp/target-repo config user.name "github-actions[bot]"
+          git -C /tmp/target-repo config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C /tmp/target-repo add -A
+
+          if ! git -C /tmp/target-repo diff --cached --quiet; then
+            git -C /tmp/target-repo commit -m "raviole: update blu_spark Clang 20 Image.lz4 with 6.1 modules from ${SRC_SHA:0:7}"
+            git -C /tmp/target-repo push -u origin "$TARGET_BRANCH"
+          else
+            echo "Tidak ada perubahan file pada $TARGET_BRANCH."
+          fi
