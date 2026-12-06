@@ -1,4 +1,4 @@
-name: Build blu_spark Kernel (Clang 20)
+name: Build blu_spark Kernel (Clang 20) & Push to raviole-kernels
 
 on:
   workflow_dispatch:
@@ -64,22 +64,65 @@ jobs:
           make -j$(nproc) "${MAKE_ARGS[@]}" Image.lz4 modules
           make "${MAKE_ARGS[@]}" INSTALL_MOD_PATH=out/modules_install INSTALL_MOD_STRIP=1 modules_install
 
-      - name: Package boot.img for raviole (gs101)
+      - name: Package boot.img & collect all prebuilt outputs
         run: |
+          set -e
           python3 $HOME/tools/mkbootimg.py \
             --kernel out/arch/arm64/boot/Image.lz4 \
             --header_version 4 \
             --os_version 16.0.0 \
             --os_patch_level 2026-12 \
             -o out/boot.img
-          ls -lh out/arch/arm64/boot/Image.lz4 out/boot.img
+
+          mkdir -p out/dist
+          cp -f out/boot.img out/dist/boot.img
+          cp -f out/arch/arm64/boot/Image.lz4 out/dist/Image.lz4
+          cp -f out/System.map out/dist/System.map
+
+          [ -f out/arch/arm64/boot/dtbo.img ] && cp -f out/arch/arm64/boot/dtbo.img out/dist/dtbo.img || true
+          [ -f out/arch/arm64/boot/dtb.img ] && cp -f out/arch/arm64/boot/dtb.img out/dist/dtb.img || true
+          find out/arch/arm64/boot/dts -name "*.dtb" -exec cp -f {} out/dist/ \; 2>/dev/null || true
+
+          # Salin seluruh modul kernel (.ko) dan metadata modules.*
+          find out/modules_install/lib/modules -type f \( -name "*.ko" -o -name "modules.*" \) -exec cp -f {} out/dist/ \; 2>/dev/null || true
+
+          ls -lh out/dist/
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
           name: bluspark-raviole-clang20
-          path: |
-            out/arch/arm64/boot/Image.lz4
-            out/boot.img
-            out/System.map
+          path: out/dist/
           retention-days: 7
+
+      - name: Push complete prebuilt kernel & modules to raviole-kernels (lineage-24.0/6.1)
+        env:
+          TARGET_REPO: Google-Pixel-6-Series/android_device_google_raviole-kernels
+          TARGET_BRANCH: lineage-24.0
+          GH_TOKEN: ${{ secrets.TARGET_REPO_TOKEN_KERNEL }}
+          SRC_SHA: ${{ github.sha }}
+        run: |
+          set -e
+          if [ -z "$GH_TOKEN" ]; then
+            echo "ERROR: Secret TARGET_REPO_TOKEN_KERNEL belum diatur di repository secrets."
+            exit 1
+          fi
+
+          rm -rf /tmp/target-repo
+          git clone --depth=1 --branch "$TARGET_BRANCH" "https://x-access-token:${GH_TOKEN}@github.com/${TARGET_REPO}.git" /tmp/target-repo
+
+          find /tmp/target-repo -maxdepth 1 ! -name '.git' ! -name '.' -exec rm -rf {} +
+          mkdir -p /tmp/target-repo/6.1
+          cp -rf out/dist/. /tmp/target-repo/6.1/
+
+          cd /tmp/target-repo
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+
+          if ! git diff --cached --quiet; then
+            git commit -m "raviole: update blu_spark Clang 20 prebuilts (6.1) from ${SRC_SHA:0:7}"
+            git push origin "$TARGET_BRANCH"
+          else
+            echo "Tidak ada perubahan file pada $TARGET_BRANCH."
+          fi
